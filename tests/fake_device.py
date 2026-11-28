@@ -5,7 +5,10 @@ Behaviour modelled (from the original driver and command_list.md):
 * ``Q`` enables reporting and makes the device send one 66-byte ``KB`` status
   frame, followed by 27-byte report frames while reporting is on;
 * ``W`` disables reporting; ``N``/``F`` switch the output; ``V``/``I``/``B``/``D``
-  set setpoints/limits in protocol units.
+  set setpoints/limits in protocol units;
+* ``V``/``I`` are acknowledged with ``VVVVA IIIIA`` (10 bytes) and ``B``/``D``
+  with the protection block ``LLLLA KKKKA WWWWWA tA hhA mmA ssA`` (27 bytes),
+  carrying the values actually applied (HIL 2026-11-28).
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ class FakeDevice:
         self.fail_write = False
         self.fail_read = False
         self.short_write = False
+        self.send_acks = True
 
     # -- frames -------------------------------------------------------------
 
@@ -88,6 +92,11 @@ class FakeDevice:
                 units = self.setpoint_transform(letter, units)
             attr = {"V": "vset", "I": "iset", "B": "ovp", "D": "ocp"}[letter]
             setattr(self, attr, units)
+            if self.send_acks:
+                if letter in "VI":
+                    self.tx += f"{self.vset:04d}A{self.iset:04d}A".encode()
+                else:
+                    self.tx += f"{self.ovp:04d}A{self.ocp:04d}A36000A0A00A00A00A".encode()
         elif cmd == "N":
             self.output = self.error == 0
         elif cmd == "F":

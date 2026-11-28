@@ -10,6 +10,9 @@ from _common import parse_args, safe_shutdown
 
 from dc6006l import DC6006L, DC6006LError, ResponseTimeoutError
 
+MAX_MISSED_REPORTS = 5  # consecutive timeouts before giving up
+RESTART_DELAY = 5  # s
+
 
 def main() -> None:
     args = parse_args(__doc__)
@@ -20,17 +23,23 @@ def main() -> None:
             psu.set_voltage(2.0)
             psu.output_on()
             psu.start_reporting()
+            missed = 0
             while True:
                 try:
                     r = psu.read_report(timeout=2.0)
                 except ResponseTimeoutError:
-                    print("no report received - state unknown")
+                    missed += 1
+                    print(f"no report received ({missed}/{MAX_MISSED_REPORTS}) - state unknown")
+                    if missed >= MAX_MISSED_REPORTS:
+                        print("ERROR: device stopped reporting")
+                        break
                     continue
+                missed = 0
                 print(f"V={r.voltage} V  I={r.current} A  output={'ON' if r.output_on else 'OFF'}")
                 if r.output_on and r.current == 0:
                     print("current is 0 - restarting output")
                     psu.output_off()
-                    time.sleep(5)
+                    time.sleep(RESTART_DELAY)
                     psu.output_on()
         except KeyboardInterrupt:
             pass

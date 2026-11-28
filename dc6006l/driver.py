@@ -51,10 +51,18 @@ class DC6006L:
     :param output_attempts: how many times ``N``/``F`` is sent before
         :class:`OutputStateError` is raised. These commands set an absolute
         state (they are not toggles), so resending them is idempotent.
-    :param disable_output_on_mismatch: if a setpoint or protection readback
-        differs from the request while the output is ON, switch the output
-        OFF before raising :class:`VerificationError` (fail-safe).
+    :param disable_output_on_mismatch: fail-safe. If a setpoint or
+        protection readback differs from the request while the output is ON,
+        switch the output OFF before raising :class:`VerificationError`. If
+        the readback fails altogether, send OFF before raising
+        :class:`IndeterminateError` (the output state was unknown anyway).
     :param min_command_interval: minimum seconds between two commands.
+    :param inter_byte_delay: seconds between the bytes of one command. The
+        device corrupts commands sent as one burst; ``0`` disables pacing
+        (only for simulated devices).
+    :param read_timeout: serial read timeout in seconds (polling granularity).
+    :param check_port_exists: check that ``port`` exists before opening it;
+        set to ``False`` for names the check cannot recognise.
     :param serial_factory: for tests; called as ``factory(port, **kwargs)``
         instead of :class:`serial.Serial`. Skips the port-exists check.
     """
@@ -67,17 +75,25 @@ class DC6006L:
         status_attempts: int = 3,
         output_attempts: int = 3,
         disable_output_on_mismatch: bool = True,
-        min_command_interval: float = 0.1,
+        min_command_interval: float = 0.3,
         read_timeout: float = 0.02,
+        inter_byte_delay: float = 0.002,
+        check_port_exists: bool = True,
         serial_factory: Optional[SerialFactory] = None,
     ) -> None:
         if status_attempts < 1 or output_attempts < 1:
             raise ValueError("attempt counts must be >= 1")
+        if not status_timeout > 0 or not read_timeout > 0:
+            raise ValueError("status_timeout and read_timeout must be > 0")
+        if not min_command_interval >= 0 or not inter_byte_delay >= 0:
+            raise ValueError("min_command_interval and inter_byte_delay must be >= 0")
         self._t = SerialTransport(
             port,
             serial_factory=serial_factory,
+            check_port_exists=check_port_exists,
             read_timeout=read_timeout,
             min_command_interval=min_command_interval,
+            inter_byte_delay=inter_byte_delay,
         )
         self._status_timeout = status_timeout
         self._status_attempts = status_attempts
@@ -97,8 +113,12 @@ class DC6006L:
 
     @property
     def reporting(self) -> bool:
-        """Whether periodic reporting was enabled via :meth:`start_reporting`."""
-        return self._reporting
+        """Whether periodic reporting was enabled via :meth:`start_reporting`.
+
+        ``False`` whenever the connection is closed, including after a
+        :class:`TransportError`.
+        """
+        return self._reporting and self._t.is_open
 
     def open(self) -> "DC6006L":
         """Open the port and put reporting in a known (stopped) state.
@@ -176,7 +196,8 @@ class DC6006L:
         Returns the confirmed status. Raises :class:`ValidationError` before
         any I/O for invalid input, :class:`VerificationError` if the device
         reads back a different setpoint, :class:`IndeterminateError` if the
-        readback failed (the command is not resent).
+        readback failed (the command is not resent; with the fail-safe
+        enabled the output is switched OFF first, see ``output_disabled``).
         """
         units = v.to_units(volts, v.VOLTAGE)
         return self._apply(p.encode_voltage(units), "voltage_set", v.from_units(units, v.VOLTAGE), v.VOLTAGE)
@@ -203,10 +224,15 @@ class DC6006L:
             try:
                 status = self._read_status()
             except (ResponseTimeoutError, ProtocolError) as exc:
+                # The device may now apply a wrong value and the output state
+                # is unknown: sending OFF is harmless if it already was OFF.
+                disabled = self._disable_on_mismatch and self._failsafe_off()
                 raise IndeterminateError(
                     f"{name} command sent but the {quantity.name} could not be read back ({exc}); "
-                    "device state is unknown and the command was not resent",
+                    "device state is unknown and the command was not resent"
+                    + ("; output switched OFF" if disabled else ""),
                     command=name,
+                    output_disabled=disabled,
                 ) from exc
             actual = getattr(status, field)
             if actual == expected:
@@ -226,6 +252,8 @@ class DC6006L:
             )
 
     def _failsafe_off(self) -> bool:
+        if not self._t.is_open:
+            return False
         try:
             self._set_output(False)
             return True

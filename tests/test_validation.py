@@ -84,3 +84,38 @@ def test_every_protection_step_encodes_exactly():
         assert p.encode_ovp(v.to_units(c / 100, v.OVP)) == f"B{c:04d}\r\n".encode()
     for c in range(0, 6001):
         assert p.encode_ocp(v.to_units(c / 1000, v.OCP)) == f"D{c:04d}\r\n".encode()
+
+
+# -- review fixes ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prec", [2, 3, 4, 5])
+@pytest.mark.parametrize("value", [12.345, 59.995, Decimal("12.345")])
+def test_caller_decimal_context_cannot_cause_rounding(prec, value):
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        with pytest.raises(ValidationError, match="resolution"):
+            v.to_units(value, v.VOLTAGE)
+
+
+def test_caller_decimal_context_does_not_affect_conversion():
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        assert v.to_units(59.99, v.VOLTAGE) == 5999
+        assert v.from_units(5999, v.VOLTAGE) == Decimal("59.99")
+        assert p.parse_report(b"5999A5999A9999A0A029A0A0A1A").power == Decimal("99.99")
+
+
+def test_decimal_input_has_no_noise_tolerance():
+    with pytest.raises(ValidationError, match="resolution"):
+        v.to_units(Decimal("5.0000000001"), v.VOLTAGE)
+    assert v.to_units(5.0000000001, v.VOLTAGE) == 500  # float noise still accepted
+
+
+def test_absurd_decimal_is_validation_error():
+    with pytest.raises(ValidationError):
+        v.to_units(Decimal("1e100000"), v.VOLTAGE)

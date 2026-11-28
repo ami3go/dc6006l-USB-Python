@@ -114,7 +114,7 @@ def _report_fields(g: Tuple[bytes, ...], raw: bytes) -> dict:
     return dict(
         voltage=v.from_units(int(g[0]), v.VOLTAGE),
         current=v.from_units(int(g[1]), v.CURRENT),
-        power=int(g[2]) * v.VOLTAGE.resolution,  # 0.01 W
+        power=v.scale(int(g[2]), v.POWER_RESOLUTION),  # 0.01 W
         unknown_p1=int(g[3]),
         temperature=int(g[4]),
         mode=mode,
@@ -151,7 +151,7 @@ def parse_status(raw: bytes) -> Status:
         current_set=v.from_units(int(g[9]), v.CURRENT),
         ovp=v.from_units(int(g[10]), v.VOLTAGE),
         ocp=v.from_units(int(g[11]), v.CURRENT),
-        opp=int(g[12]) * v.VOLTAGE.resolution,  # 0.01 W
+        opp=v.scale(int(g[12]), v.POWER_RESOLUTION),  # 0.01 W
         timer_enabled=timer_en == 1,
         timer_hours=hh,
         timer_minutes=mm,
@@ -202,30 +202,34 @@ class FrameScanner:
         return out
 
     def _next(self) -> Optional[Union[Frame, ProtocolError]]:
+        # Iterative (not recursive): a long run of "KB" + garbage must not
+        # exhaust the stack.
+        start = 0
         buf = bytes(self._buf)
-        kb = buf.find(STATUS_PREFIX)
-        rm = _REPORT_RE.search(buf)
-        # A status frame contains a report body at offset 2: if a status
-        # prefix precedes the first report match, the status frame wins, and
-        # we must wait for it to complete instead of emitting its inner body.
-        if kb != -1 and (rm is None or kb <= rm.start()):
-            sm = _STATUS_RE.match(buf, kb)
-            if sm:
-                return self._take(kb, sm.end(), parse_status)
-            if len(buf) - kb < STATUS_LEN and _could_be_status_prefix(buf[kb:]):
-                # Possibly incomplete status frame: keep it, drop what precedes.
-                self._drop(kb)
+        while True:
+            kb = buf.find(STATUS_PREFIX, start)
+            rm = _REPORT_RE.search(buf, start)
+            # A status frame contains a report body at offset 2: if a status
+            # prefix precedes the first report match, the status frame wins,
+            # and we must wait for it to complete instead of emitting its
+            # inner body.
+            if kb != -1 and (rm is None or kb <= rm.start()):
+                sm = _STATUS_RE.match(buf, kb)
+                if sm:
+                    return self._take(kb, sm.end(), parse_status)
+                if len(buf) - kb < STATUS_LEN and _could_be_status_prefix(buf[kb:]):
+                    # Possibly incomplete status frame: keep it, drop what precedes.
+                    self._drop(kb)
+                    return None
+                # "KB" followed by garbage: skip the prefix and rescan.
+                start = kb + len(STATUS_PREFIX)
+                continue
+            if rm is None:
+                # Keep the tail that could still start a frame.
+                keep = max(REPORT_LEN - 1, 0)
+                self._drop(max(start, len(buf) - keep))
                 return None
-            # "KB" followed by garbage: skip the prefix and rescan.
-            self._drop(kb + len(STATUS_PREFIX))
-            return self._next()
-        if rm is None:
-            # Keep the tail that could still start a frame.
-            keep = REPORT_LEN - 1
-            if len(buf) > keep:
-                self._drop(len(buf) - keep)
-            return None
-        return self._take(rm.start(), rm.end(), parse_report)
+            return self._take(rm.start(), rm.end(), parse_report)
 
     def _drop(self, n: int) -> None:
         if n > 0:

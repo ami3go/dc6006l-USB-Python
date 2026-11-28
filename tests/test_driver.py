@@ -85,6 +85,73 @@ def test_port_not_found(monkeypatch):
         DC6006L("COM9").open()
 
 
+@pytest.mark.parametrize("name", ["socket://127.0.0.1:1", "rfc2217://host:1", "loop://"])
+def test_port_check_accepts_urls(monkeypatch, name):
+    import dc6006l.transport as t
+
+    monkeypatch.setattr(t, "list_ports", lambda: [])
+    assert t.port_exists(name)
+
+
+def test_port_check_accepts_symlink(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    import dc6006l.transport as t
+
+    if sys.platform.startswith("win"):
+        pytest.skip("POSIX symlinks")
+    target = tmp_path / "ttyUSB0"
+    target.touch()
+    link = tmp_path / "usb-FNIRSI-if00"
+    os.symlink(target, link)
+    monkeypatch.setattr(t, "list_ports", lambda: [])
+    assert t.port_exists(str(link))
+
+
+def test_port_check_windows_names(monkeypatch):
+    import dc6006l.transport as t
+
+    monkeypatch.setattr(t.sys, "platform", "win32")
+    monkeypatch.setattr(t, "list_ports", lambda: ["COM5"])
+    assert t.port_exists("com5") and t.port_exists("\\\\.\\COM5")
+    assert not t.port_exists("COM6")
+
+
+def test_port_check_can_be_disabled(monkeypatch):
+    import dc6006l.transport as t
+
+    monkeypatch.setattr(t, "list_ports", lambda: [])
+    opened = []
+    monkeypatch.setattr(t, "_default_factory", lambda port, **kw: opened.append(port) or object())
+    t.SerialTransport("weird-name", check_port_exists=False).open()
+    assert opened == ["weird-name"]
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(status_timeout=0),
+        dict(status_timeout=-1),
+        dict(read_timeout=0),
+        dict(min_command_interval=-0.1),
+        dict(inter_byte_delay=-0.001),
+    ],
+)
+def test_invalid_options_rejected(kw):
+    with pytest.raises(ValueError):
+        DC6006L("X", **kw)
+
+
+def test_reporting_false_after_transport_error(psu, dev):
+    psu.start_reporting()
+    assert psu.reporting
+    dev.fail_read = True
+    with pytest.raises(TransportError):
+        psu.read_report()
+    assert not psu.reporting
+
+
 def test_factory_exception_becomes_transport_error():
     def boom(port, **kw):
         raise OSError("busy")
@@ -231,6 +298,43 @@ def test_setter_no_readback_is_indeterminate_and_not_resent(psu, dev):
     assert cmds(dev).count("V0500") == 1
 
 
+def test_setter_no_readback_with_output_on_sends_off(psu, dev):
+    dev.output = True
+    dev.answer_status = False
+    with pytest.raises(IndeterminateError) as ei:
+        psu.set_voltage(5)
+    assert "F" in cmds(dev) and not dev.output
+    assert not ei.value.output_disabled  # OFF sent but could not be confirmed
+    assert cmds(dev).count("V0500") == 1
+
+
+def test_setter_readback_recovers_for_failsafe_off(psu, dev):
+    dev.output = True
+    mangled = []
+
+    def mangle_first(frame):
+        if not mangled:
+            mangled.append(1)
+            return frame.replace(b"KB", b"KC")
+        return frame
+
+    dev.status_mangler = mangle_first
+    psu._status_attempts = 1
+    with pytest.raises(IndeterminateError) as ei:
+        psu.set_voltage(5)
+    assert ei.value.output_disabled and not dev.output
+
+
+def test_setter_no_readback_failsafe_disabled(make_psu, dev):
+    psu = make_psu(disable_output_on_mismatch=False).open()
+    dev.output = True
+    dev.answer_status = False
+    with pytest.raises(IndeterminateError) as ei:
+        psu.set_voltage(5)
+    assert "F" not in cmds(dev) and dev.output
+    assert not ei.value.output_disabled
+
+
 # -- protection (finding 1) -----------------------------------------------------
 
 
@@ -350,3 +454,38 @@ def test_concurrent_callers_do_not_interleave(psu, dev):
         if c.startswith("V"):
             assert [x[1] for x in log[idx : idx + 4]] == [c, "W", "Q", "W"]
             assert {x[0] for x in log[idx : idx + 4]} == {tid}
+
+
+def test_inter_byte_delay_writes_one_byte_at_a_time(make_psu, dev, monkeypatch):
+    import dc6006l.transport as t
+
+    psu = make_psu(inter_byte_delay=0.0001).open()
+    sizes = []
+    orig = type(psu._t._ser).write
+
+    def spy(self, data):
+        sizes.append(len(data))
+        return orig(self, data)
+
+    monkeypatch.setattr(type(psu._t._ser), "write", spy)
+    sleeps = []
+    monkeypatch.setattr(t.time, "sleep", lambda s: sleeps.append(s))
+    psu.set_voltage(1.23)
+    assert set(sizes) == {1}
+    assert "V0123" in cmds(dev) and dev.vset == 123
+    assert sleeps.count(0.0001) >= len("V0123\r\n") - 1
+
+
+def test_short_write_detected_with_byte_pacing(make_psu, dev):
+    psu = make_psu(inter_byte_delay=0.0001).open()
+    dev.short_write = True  # every 1-byte write reports 0 bytes
+    with pytest.raises(TransportError):
+        psu.get_status()
+
+
+def test_defaults_match_hil_timing():
+    import inspect
+
+    sig = inspect.signature(DC6006L)
+    assert sig.parameters["min_command_interval"].default >= 0.3
+    assert sig.parameters["inter_byte_delay"].default >= 0.001

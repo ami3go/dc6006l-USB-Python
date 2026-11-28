@@ -49,7 +49,7 @@ VVVV  IIII  PPPP  x  TTT  m  e  o
 |---|---|---|---|
 | V | 4 | measured output voltage | 0.01 V |
 | I | 4 | measured output current | 1 mA |
-| P | 4 | output power | 0.01 W (1.99 V × 0.700 A = 1.39 W) |
+| P | 4 | output power | 0.01 W (1.99 V × 0.700 A = 1.39 W); see open question 7 |
 | x | 1 | **[unknown]**, exposed as `unknown_p1` | – |
 | T | 3 | temperature | °C **[assumed]** |
 | m | 1 | 0 = CV, 1 = CC | – |
@@ -84,36 +84,79 @@ SSSSA CCCCA LLLLA KKKKA WWWWWA tA hhA mmA ssA
 | hh, mm, ss | 2 each | timer | h, min, s |
 
 The layout is **[observed]** (parsed by the original `get_status`). The
-*meaning* of the setpoint/limit fields is the original author's
-interpretation **[assumed]**; the driver relies on it for verification, so it
-must be confirmed by the HIL runbook (`docs/HIL_RUNBOOK.md`, step 3).
+mapping command → field (`V`→S, `I`→C, `B`→L, `D`→K) is **[observed, HIL
+2026-11-28]**: every write was reflected in exactly that field and in the
+command ack. The front panel was not compared, so the *physical* meaning
+(e.g. that L really trips OVP) is still **[assumed]** until HIL steps 4–6.
 
 The meaning of the `KB` prefix is **[unknown]**.
 
+## Command replies (acks) **[observed, HIL 2026-11-28]**
+
+The device acknowledges setpoint commands with the values it actually
+applied (no terminator, like all frames):
+
+| Command | Reply | Bytes |
+|---|---|---|
+| `V` / `I` | `VVVVA IIIIA` – voltage and current setpoint | 10 |
+| `B` / `D` | `LLLLA KKKKA WWWWWA tA hhA mmA ssA` – the protection block of the status frame | 27 |
+| `N` / `F` / `W` | none observed | – |
+
+In every trial the ack matched the following status frame, including the
+corrupted cases below. The driver currently ignores acks (they can never be
+parsed as a report or status frame) and verifies via a status frame.
+
+## Timing **[observed, HIL 2026-11-28]**
+
+* **Device tick ≈ 226–229 ms.** Reports arrive every 228 ms; command→answer
+  latencies are quantised to that tick. The firmware appears to handle one
+  received line per tick: a second command arriving before the tick
+  replaces (loses) the first. With 0.1 s between commands, up to 100 % of
+  setpoints and ~50 % of status requests were lost; with 0.2 s ~35 %;
+  with **0.3 s, 0 of 275**.
+* **Bytes of one command must not be sent back-to-back.** Written as one
+  burst, ~7 % of `Vnnnn` commands were applied with a wrong value and ~7 %
+  were lost (n = 60), e.g. `V0016` → 1.68 V, `V0008` → 0.80 V,
+  `V0243` → 2.40 V. A lost digit makes the CR read as a trailing `0`
+  (`V0070` → `V070` → 7.00 V): this is the **root cause of the historic
+  "0.7 V applied as 7 V / 70 V" report**. With ≥ 1 ms between bytes: 0 of
+  180 corrupted.
+* A status frame arrives one tick or so after `Q` (≈ 0.04–0.3 s).
+* After `N` the output soft-starts: ~0.5 s from 0 to 3.30 V (open
+  terminals); the first status frame after `N` already reports
+  `output_on=1` with 0.00 V. After `F` the next frame showed 0.00 V.
+
 ## How the driver uses the protocol
 
+* **Pacing**: ≥ 0.3 s between commands (`min_command_interval`) and 2 ms
+  between the bytes of one command (`inter_byte_delay`). Do not lower these
+  for real hardware.
 * **Status read** (`get_status`): `W`, then drop all received bytes, `Q`,
   wait for a `KB` status frame received after `Q`, then `W` again if
   reporting was off before. Retried up to `status_attempts` times (read-only,
-  safe to retry).
+  safe to retry). ≈ 0.9 s with default pacing.
 * **Setpoint/protection**: write the command once, then perform a status
   read and compare the corresponding field exactly (same resolution). Never
-  resent automatically.
+  resent automatically. On mismatch with output ON, or on failed readback,
+  output OFF is sent.
 * **Output**: write `N`/`F`, then a status read; resend up to
   `output_attempts` times (absolute commands, idempotent).
-* At least 0.1 s between commands (the original driver always slept ≥ 0.1 s;
-  pacing is kept as a precaution).
 
 ## Open questions
 
-1. Does the device send any reply to `V`/`I`/`B`/`D`/`N`/`F`? The original
-   driver read 10 or 27 bytes after them, which match the beginning of a
-   report frame; the driver no longer reads command replies.
-2. Report frame rate.
+1. ~~Replies to commands~~ – answered, see "Command replies".
+2. ~~Report frame rate~~ – answered: 228 ms.
 3. Meaning of field `x` and of `KB`.
-4. Root cause of the reported "0.7 V applied as 7 V / 70 V" issue (README,
-   13.04.2021): firmware parsing vs. line corruption. The driver detects such
-   a mismatch via readback and switches the output off, but cannot prevent the
-   device from briefly applying the wrong value.
+4. ~~Root cause of "0.7 V applied as 7 V / 70 V"~~ – answered: bytes lost
+   when a command is sent as one burst, see "Timing". The readback still
+   catches any remaining corruption; with the output ON a wrong value is
+   live until then (≈ 1.2 s with default pacing).
 5. Whether limits differ between hardware/firmware revisions.
 6. Whether values written while the output is ON take effect immediately.
+7. The report power field has 4 digits at 0.01 W (max 99.99 W) but the
+   supply is rated 360 W. Above 99.99 W the device must either change scale
+   or wrap; the driver assumes 0.01 W always. Confirm with a load > 100 W.
+8. A status frame that arrives after its read already timed out can be taken
+   for the answer to the next request; the frames carry no sequence number.
+   The driver drains input before each request, which only narrows this
+   window.

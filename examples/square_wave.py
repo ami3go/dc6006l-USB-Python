@@ -13,6 +13,7 @@ from _common import parse_args, safe_shutdown
 from dc6006l import DC6006L, DC6006LError
 
 V_HIGH = 5.0  # V
+I_LIMIT = 0.5  # A
 REPEATS = 10
 ON_TIME = 0.5  # s
 OFF_TIME = 0.8  # s
@@ -25,6 +26,7 @@ def main() -> None:
             psu.output_off()
             psu.set_ovp(V_HIGH + 0.5)
             psu.set_voltage(V_HIGH)
+            psu.set_current(I_LIMIT)
             for n in range(REPEATS):
                 s = psu.output_on()
                 time.sleep(ON_TIME)
