@@ -80,11 +80,13 @@ class IndeterminateError(DC6006LError):
 
     The device may or may not have applied the command. The driver does not
     resend setpoint/protection commands automatically in this situation.
+    ``output_disabled`` tells whether the fail-safe confirmed output OFF.
     """
 
-    def __init__(self, message: str, *, command: str) -> None:
+    def __init__(self, message: str, *, command: str, output_disabled: bool = False) -> None:
         super().__init__(message)
         self.command = command
+        self.output_disabled = output_disabled
 
 
 class OutputStateError(DC6006LError):

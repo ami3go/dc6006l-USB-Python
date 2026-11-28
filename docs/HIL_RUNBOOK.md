@@ -1,7 +1,11 @@
 # Hardware-in-the-loop (HIL) runbook
 
-**Status: NOT RUN.** This procedure has not been executed. Software tests
-(`pytest`) use a simulated device and are **not** hardware qualification.
+**Status: PARTIAL.** Steps 1–3, step 4 (without DMM) and the reporting part
+of step 7 passed on 2026-11-28 (see `docs/HIL_REPORT_2026-11-28.md`); steps
+5–6 (load, protection trip), the DMM check and the unplug test are not run
+yet.
+Software tests (`pytest`) use a simulated device and are **not** hardware
+qualification.
 
 Run only with explicit authorisation, by an operator who can physically
 disconnect the supply at any time.
@@ -62,6 +66,11 @@ Expected: CV mode (`mode == CV`), current ≈ 0.050 A (5 V / 100 Ω is below
 the 0.1 A limit). Then `set_current(0.03)` → `mode == CC`, current ≈ 0.030 A,
 DMM ≈ 3 V.
 `output_off()`.
+
+Optional, only with a load rated well above 100 W (e.g. 5 Ω at 24 V ≈
+115 W, 4.8 A): set OCP and current limit above 4.8 A, `set_voltage(24)`,
+`output_on()`, record `power` and the raw frame, compare with V × I (open
+question 7 in docs/PROTOCOL.md). `output_off()`.
 
 ## 6. Protection trip
 

@@ -10,7 +10,15 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import (
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from typing import Union
 
 from .exceptions import ValidationError
@@ -20,6 +28,17 @@ Number = Union[int, float, Decimal]
 # Values closer than this to a resolution step are accepted as float noise
 # (e.g. 0.1 + 0.2). Anything further away is rejected, not rounded.
 _FLOAT_NOISE = Decimal("1e-9")
+
+# All arithmetic runs in this private context. The thread's default decimal
+# context can be changed by any code in the process (e.g. a lower precision),
+# which would otherwise round requests silently before they are checked.
+_CONTEXT = Context(prec=60, rounding=ROUND_HALF_UP, traps=[InvalidOperation, DivisionByZero, Overflow])
+
+
+def scale(units: int, resolution: Decimal) -> Decimal:
+    """Return ``units * resolution`` exactly, independent of the caller's decimal context."""
+    with localcontext(_CONTEXT):
+        return units * resolution
 
 
 @dataclass(frozen=True)
@@ -39,11 +58,11 @@ class Quantity:
 
     @property
     def minimum(self) -> Decimal:
-        return self.min_units * self.resolution
+        return scale(self.min_units, self.resolution)
 
     @property
     def maximum(self) -> Decimal:
-        return self.max_units * self.resolution
+        return scale(self.max_units, self.resolution)
 
 
 # Limits come from the original driver (range_check / set_volt_protect) and
@@ -53,6 +72,9 @@ VOLTAGE = Quantity("voltage", "V", Decimal("0.01"), 0, 6000)
 CURRENT = Quantity("current", "A", Decimal("0.001"), 0, 6000)
 OVP = Quantity("over-voltage protection", "V", Decimal("0.01"), 20, 6100)
 OCP = Quantity("over-current protection", "A", Decimal("0.001"), 0, 6000)
+
+# Power fields (report P, status OPP) are read-only, 0.01 W per unit.
+POWER_RESOLUTION = Decimal("0.01")
 
 
 def to_decimal(value: object, name: str) -> Decimal:
@@ -86,16 +108,21 @@ def to_units(value: object, quantity: Quantity) -> int:
     """Validate ``value`` and return it in integer protocol units.
 
     Raises :class:`ValidationError` if the value is not a finite real number,
-    is not a multiple of the resolution (beyond float noise), or lies outside
-    the inclusive range. Values are never clamped.
+    is not a multiple of the resolution, or lies outside the inclusive range.
+    Values are never clamped. Only ``float`` (and other inexact real) inputs
+    get a tolerance of 1e-9 for binary rounding noise; ``int`` and
+    :class:`Decimal` inputs must be exact multiples.
     """
     dec = to_decimal(value, quantity.name)
-    try:
-        exact = dec / quantity.resolution
-        units = exact.quantize(Decimal(1), rounding=ROUND_HALF_UP)
-    except InvalidOperation as exc:  # pragma: no cover - absurdly large values
-        raise ValidationError(f"{quantity.name} {value!r} cannot be represented") from exc
-    if abs(exact - units) * quantity.resolution > _FLOAT_NOISE:
+    exact_input = isinstance(value, (Decimal, numbers.Integral))
+    with localcontext(_CONTEXT):
+        try:
+            exact = dec / quantity.resolution
+            units = exact.quantize(Decimal(1))
+            error = abs(exact - units) * quantity.resolution
+        except (InvalidOperation, Overflow) as exc:
+            raise ValidationError(f"{quantity.name} {value!r} cannot be represented") from exc
+    if error > (0 if exact_input else _FLOAT_NOISE):
         raise ValidationError(
             f"{quantity.name} {value!r} {quantity.unit} is not a multiple of the "
             f"device resolution {quantity.resolution} {quantity.unit}"
@@ -111,4 +138,4 @@ def to_units(value: object, quantity: Quantity) -> int:
 
 def from_units(units: int, quantity: Quantity) -> Decimal:
     """Convert integer protocol units back to a Decimal in physical units."""
-    return units * quantity.resolution
+    return scale(units, quantity.resolution)

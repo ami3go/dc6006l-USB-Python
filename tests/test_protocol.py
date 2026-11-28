@@ -165,3 +165,32 @@ def test_scanner_buffer_bounded():
     sc = p.FrameScanner()
     sc.feed(b"x" * 10_000)
     assert sc.pending <= sc.MAX_BUFFER
+
+
+def test_scanner_many_bad_status_prefixes_no_recursion():
+    sc = p.FrameScanner()
+    out = sc.feed(b"KB" * 5000 + b"x" + report_frame(v=9))
+    assert [f.voltage for f in out] == [Decimal("0.09")]
+
+
+def test_scanner_garbage_status_prefix_then_partial_report_kept():
+    sc = p.FrameScanner()
+    frame = report_frame(v=4)
+    assert sc.feed(b"KBxx" + frame[:10]) == []
+    out = sc.feed(frame[10:])
+    assert len(out) == 1 and out[0].voltage == Decimal("0.04")
+
+
+def test_scanner_ignores_setpoint_acks_between_frames():
+    # HIL: V/I are acked with "VVVVA IIIIA", B/D with the 27-byte protection block.
+    sc = p.FrameScanner()
+    stream = (report_frame(v=1) + b"0123A2136A" + report_frame(v=2) + b"6100A0200A36000A0A01A20A20A"
+              + report_frame(v=3) + b"0123A0100A" + status_frame(vset=123))
+    out = sc.feed(stream)
+    assert [type(f) for f in out] == [Report, Report, Report, Status]
+    assert [f.voltage for f in out[:3]] == [Decimal("0.01"), Decimal("0.02"), Decimal("0.03")]
+    assert out[3].voltage_set == Decimal("1.23")
+    out = []
+    for b in stream:
+        out += sc.feed(bytes([b]))
+    assert [type(f) for f in out] == [Report, Report, Report, Status]

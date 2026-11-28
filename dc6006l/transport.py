@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -15,6 +17,10 @@ log = logging.getLogger(__name__)
 
 BAUDRATE = 115200
 
+# discard_input() stops after this long even if data keeps arriving (e.g. a
+# continuous report stream), so it can never spin forever.
+DISCARD_MAX_SECONDS = 0.5
+
 SerialFactory = Callable[..., Any]
 
 
@@ -23,6 +29,30 @@ def list_ports() -> List[str]:
     import serial.tools.list_ports
 
     return [p.device for p in serial.tools.list_ports.comports()]
+
+
+def _normalize_port(name: str) -> str:
+    if sys.platform.startswith("win"):
+        name = name.upper()
+        if name.startswith("\\\\.\\"):
+            name = name[4:]
+        return name
+    return os.path.realpath(name)
+
+
+def port_exists(port: str) -> bool:
+    """Best-effort check that ``port`` names a serial port on this system.
+
+    Accepts pyserial URLs (``socket://``, ``rfc2217://``, ``loop://``, ...)
+    without checking, POSIX symlinks such as ``/dev/serial/by-id/...`` and
+    Windows names in any case or with the ``\\\\.\\`` prefix.
+    """
+    if "://" in port:
+        return True
+    if not sys.platform.startswith("win") and os.path.exists(port):
+        return True
+    wanted = _normalize_port(port)
+    return any(_normalize_port(p) == wanted for p in list_ports())
 
 
 def _default_factory(port: str, **kwargs: Any) -> Any:
@@ -36,9 +66,10 @@ class SerialTransport:
 
     * One re-entrant lock serialises whole transactions (:meth:`transaction`).
       One physical connection supports one in-flight transaction.
-    * Writes are paced by ``min_command_interval`` seconds. The original
-      driver always slept ~0.1 s before writing and the README reports
-      corrupted setpoints; pacing is kept as a precaution.
+    * Writes are paced by ``min_command_interval`` seconds between commands
+      and ``inter_byte_delay`` seconds between the bytes of one command.
+      HIL showed the device corrupts commands whose bytes arrive
+      back-to-back (see docs/PROTOCOL.md, "Timing").
     * Reads go through a :class:`FrameScanner`; there are no fixed-size reads
       and no blanket buffer resets. Stale input is drained explicitly via
       :meth:`discard_input`, and the number of dropped bytes is logged.
@@ -52,7 +83,8 @@ class SerialTransport:
         check_port_exists: bool = True,
         read_timeout: float = 0.02,
         write_timeout: float = 1.0,
-        min_command_interval: float = 0.1,
+        min_command_interval: float = 0.3,
+        inter_byte_delay: float = 0.002,
     ) -> None:
         self.port = port
         self._factory = serial_factory or _default_factory
@@ -60,6 +92,7 @@ class SerialTransport:
         self._read_timeout = read_timeout
         self._write_timeout = write_timeout
         self._interval = min_command_interval
+        self._byte_delay = inter_byte_delay
         self._ser: Any = None
         self._lock = threading.RLock()
         self._scanner = FrameScanner()
@@ -77,10 +110,9 @@ class SerialTransport:
             if self._ser is not None:
                 return
             if self._check_port:
-                ports = list_ports()
-                if self.port not in ports:
+                if not port_exists(self.port):
                     raise PortNotFoundError(
-                        f"serial port {self.port!r} not found; available ports: {ports}"
+                        f"serial port {self.port!r} not found; available ports: {list_ports()}"
                     )
             try:
                 self._ser = self._factory(
@@ -142,8 +174,20 @@ class SerialTransport:
             if discard_input_first:
                 self.discard_input()
             try:
-                n = self._ser.write(data)
-                self._ser.flush()
+                if self._byte_delay > 0:
+                    # The device drops or garbles bytes that arrive
+                    # back-to-back (HIL: ~7% of setpoints corrupted, e.g.
+                    # V0016 parsed as 1.68 V); 1 ms gaps eliminated it.
+                    n = 0
+                    for i in range(len(data)):
+                        if i:
+                            time.sleep(self._byte_delay)
+                        k = self._ser.write(data[i : i + 1])
+                        self._ser.flush()
+                        n += 1 if k is None else k
+                else:
+                    n = self._ser.write(data)
+                    self._ser.flush()
             except Exception as exc:
                 raise self._fail("write", exc) from exc
             finally:
@@ -170,7 +214,8 @@ class SerialTransport:
             self._require_open()
             dropped = self._scanner.pending
             self._scanner.reset()
-            while True:
+            give_up = time.monotonic() + DISCARD_MAX_SECONDS
+            while time.monotonic() < give_up:
                 try:
                     waiting = self._ser.in_waiting
                 except Exception as exc:

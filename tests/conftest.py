@@ -23,6 +23,7 @@ def make_psu(dev):
         opts = dict(
             serial_factory=dev.serial_factory,
             min_command_interval=0,
+            inter_byte_delay=0,
             status_timeout=0.1,
             status_attempts=2,
             output_attempts=3,

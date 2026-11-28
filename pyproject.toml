@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dc6006l"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Python driver for the FNIRSI DC6006L programmable power supply over USB serial"
 readme = "README.md"
 license = "Unlicense"
@@ -26,6 +26,9 @@ Homepage = "https://github.com/ami3go/dc6006l-USB-Python"
 
 [tool.setuptools]
 packages = ["dc6006l"]
+
+[tool.setuptools.dynamic]
+version = { attr = "dc6006l.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

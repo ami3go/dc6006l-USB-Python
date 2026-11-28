@@ -15,15 +15,43 @@ reference to this page.**
 ## ⚠ Safety warning
 
 The firmware is immature. On 13.04.2021 a request for 0.7 V was observed to
-be applied as 7 V or 70 V. The root cause is unknown.
+be applied as 7 V or 70 V. Hardware testing on 2026-11-28 reproduced this
+(e.g. 0.16 V applied as 1.68 V) and found the cause: the device loses or
+garbles bytes when a command arrives as one burst, and loses whole commands
+sent less than one device tick (~0.23 s) apart. The driver therefore paces
+bytes (2 ms) and commands (0.3 s) – **do not lower `inter_byte_delay` or
+`min_command_interval` for real hardware**. With this pacing 0 of 275
+setpoints were corrupted; see [docs/PROTOCOL.md](docs/PROTOCOL.md#timing-observed-hil-2026-11-28).
 
 * **Always configure over-voltage protection** (`set_ovp`) before switching
   the output on, and set voltage while the output is OFF.
 * The driver reads back every setting and raises an error if the device
   reports a different value; on a mismatch with the output ON it switches the
-  output OFF. It cannot stop the device from briefly applying a wrong value.
+  output OFF; if the readback fails altogether it also sends OFF. It cannot
+  stop the device from applying a wrong value until the mismatch is detected:
+  with the default pacing that is ~1.2 s (command, `W`, `Q`, readback, then
+  `F`). Each verified call takes ~0.9–1.2 s.
 * Use the driver only where an unexpected voltage cannot cause harm, or add
   independent hardware protection.
+
+## Hardware-verified update (2026-11-28)
+
+> **Note:** this version was tested against a real DC6006L, not only the
+> simulator. Results are in
+> [docs/HIL_REPORT_2026-11-28.md](docs/HIL_REPORT_2026-11-28.md).
+>
+> * **Root cause of the "0.7 V → 7 V" bug found and fixed:** commands are now
+>   written byte by byte (2 ms apart) and at least 0.3 s apart. Before this
+>   fix ~7 % of setpoints were applied with a wrong value; after it, 0 of 275.
+> * **Slower but reliable:** every confirmed call (`set_*`, `output_on/off`,
+>   `get_status`) now takes ~0.9–1.2 s.
+> * **Soft start:** after `output_on()` the voltage ramps up over ~0.5 s.
+> * **Other fixes:** input validation no longer depends on the global
+>   `decimal` context, `/dev/serial/by-id/...` port names work, and a failed
+>   readback after a setpoint switches the output OFF.
+> * **Not yet verified on hardware:** operation under load, CV/CC switching,
+>   OVP/OCP trips and USB unplug (runbook steps 5–7,
+>   [docs/HIL_RUNBOOK.md](docs/HIL_RUNBOOK.md)).
 
 ## Installation
 
@@ -62,7 +90,10 @@ All values are in volts, amperes, watts, °C. Inputs may be `int`, `float` or
 `Decimal`; returned values are `Decimal`. Inputs are validated **before** any
 serial I/O: out-of-range values, values finer than the resolution, `bool`,
 strings, NaN and infinity raise `ValidationError`. Nothing is ever clamped or
-rounded.
+rounded: `int` and `Decimal` inputs must be exact multiples of the resolution;
+only `float` inputs get a 1e-9 tolerance for binary rounding noise (so
+`0.1 + 0.2` is accepted as 0.30). Conversion does not depend on the
+process-wide `decimal` context.
 
 | Method | Range / resolution | Returns |
 |---|---|---|
@@ -73,7 +104,7 @@ rounded.
 | `set_current(a)` | 0 – 6 A, 0.001 A | `Status` (verified) |
 | `set_ovp(v)` | 0.2 – 61 V, 0.01 V | `Status` (verified) |
 | `set_ocp(a)` | 0 – 6 A, 0.001 A | `Status` (verified) |
-| `output_on()` / `output_off()` | – | `Status` (confirmed) |
+| `output_on()` / `output_off()` | – | `Status` (confirmed; the output soft-starts over ~0.5 s, so `voltage` may still be rising) |
 | `start_reporting()` / `stop_reporting()` | – | `None` |
 | `read_report(timeout=1.0)` | requires reporting | `Report` (fresh) |
 | `list_ports()` | – | `list[str]` |
@@ -95,13 +126,13 @@ All derive from `DC6006LError`.
 | Exception | Meaning |
 |---|---|
 | `ValidationError` (also `ValueError`) | bad input; nothing was sent |
-| `PortNotFoundError` | port does not exist |
+| `PortNotFoundError` | port does not exist (symlinks like `/dev/serial/by-id/...`, any-case Windows names and pyserial URLs are accepted; pass `check_port_exists=False` to skip the check) |
 | `NotConnectedError` | used before `open()` / after `close()` |
 | `TransportError` | serial I/O failed; the connection is closed |
 | `ResponseTimeoutError` | no valid frame in time |
 | `ProtocolError` | only malformed frames received |
 | `VerificationError` | device reads back a different value (`.requested`, `.actual`, `.status`, `.output_disabled`) |
-| `IndeterminateError` | command sent, effect unknown (readback failed); not resent |
+| `IndeterminateError` | command sent, effect unknown (readback failed); not resent; `.output_disabled` tells whether the fail-safe confirmed output OFF |
 | `OutputStateError` | ON/OFF not confirmed; `.last_status is None` means state UNKNOWN |
 | `ReportingError` | `read_report()` without `start_reporting()` |
 
