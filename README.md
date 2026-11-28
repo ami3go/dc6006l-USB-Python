@@ -34,6 +34,25 @@ setpoints were corrupted; see [docs/PROTOCOL.md](docs/PROTOCOL.md#timing-observe
 * Use the driver only where an unexpected voltage cannot cause harm, or add
   independent hardware protection.
 
+## Hardware-verified update (2026-11-28)
+
+> **Note:** this version was tested against a real DC6006L, not only the
+> simulator. Results are in
+> [docs/HIL_REPORT_2026-11-28.md](docs/HIL_REPORT_2026-11-28.md).
+>
+> * **Root cause of the "0.7 V → 7 V" bug found and fixed:** commands are now
+>   written byte by byte (2 ms apart) and at least 0.3 s apart. Before this
+>   fix ~7 % of setpoints were applied with a wrong value; after it, 0 of 275.
+> * **Slower but reliable:** every confirmed call (`set_*`, `output_on/off`,
+>   `get_status`) now takes ~0.9–1.2 s.
+> * **Soft start:** after `output_on()` the voltage ramps up over ~0.5 s.
+> * **Other fixes:** input validation no longer depends on the global
+>   `decimal` context, `/dev/serial/by-id/...` port names work, and a failed
+>   readback after a setpoint switches the output OFF.
+> * **Not yet verified on hardware:** operation under load, CV/CC switching,
+>   OVP/OCP trips and USB unplug (runbook steps 5–7,
+>   [docs/HIL_RUNBOOK.md](docs/HIL_RUNBOOK.md)).
+
 ## Installation
 
 Python ≥ 3.9. The only runtime dependency is `pyserial`.
